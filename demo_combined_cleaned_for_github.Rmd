@@ -1,0 +1,599 @@
+---
+title: "Social network and clustering analysis"
+author: "Sophia Winkler-Schor"
+date: "2026-04-27"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 8,
+  fig.height = 6
+)
+```
+
+# Overview
+
+This R Markdown file reproduces the social network analysis, cluster analysis, and selected follow-up analyses used in the manuscript. The workflow is organized to avoid repeated code: helper functions are defined once, then applied to the full network and each of the six individual networks.
+
+The analysis proceeds in five steps:
+
+1. Load packages and define file paths.
+2. Clean node and edge tables and validate that all edge endpoints exist in the node table.
+3. Construct igraph network objects and calculate node-level and network-level metrics.
+4. Conduct Gower-distance cluster analysis and summarize cluster differences.
+5. Run optional spatial analyses linking network ties to geographic distance.
+
+# 1. Packages and paths
+
+```{r packages}
+required_packages <- c(
+  "dplyr", "tidyr", "purrr", "readr", "stringr", "janitor", "tibble",
+  "igraph", "cluster", "ggplot2", "knitr", "broom", "geosphere"
+)
+
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages) > 0) {
+  stop("Install missing packages before running this file: ", paste(missing_packages, collapse = ", "))
+}
+
+invisible(lapply(required_packages, library, character.only = TRUE))
+```
+
+```{r paths}
+# Full combined network files.
+full_nodes_file <- "attributes_all_f.csv"
+full_edges_file <- "Edgelist_all_f.csv"
+
+# Individual network files exported from Gephi or prior processing.
+network_files <- tibble::tribble(
+  ~network, ~nodes_file, ~edges_file,
+  "GB",  "gb_node_attributes_unweighted_v1.csv",  "gb_edgelist_unweighted_v1.csv",
+  "OZ",  "oz_node_attributes_unweighted_v3.csv",  "oz_edgelist_unweighted_v3.csv",
+  "BTL", "btl_node_attributes_unweighted_v2.csv", "btl_edgelist_unweighted_v2.csv",
+  "LFW", "lfw_node_attributes_unweighted_v2.csv", "lfw_edgelist_unweighted_v2.csv",
+  "UFW", "ufw_node_attributes_unweighted_v3.csv", "ufw_edgelist_unweighted_v3.csv",
+  "DK",  "DK_node_attributes_unweighted_v2.csv",  "DK_edgelist_unweighted_v2.csv"
+)
+
+cluster_file = "Cluster_analysis_variables_final.csv"
+spatial_file <- "spatial_analysis_final.csv"
+
+# Optional manual exclusions noted in the original exploratory script.
+nodes_to_drop <- c("f284")
+```
+
+# 2. Helper functions
+
+These functions standardize column names, clean identifiers, construct graphs, calculate metrics, and export reproducible tables. Keeping these steps in functions prevents the same code from being repeated for every network.
+
+```{r helper-cleaning}
+clean_character_columns <- function(data) {
+  data %>%
+    mutate(across(where(is.character), ~ str_squish(str_to_lower(.x))))
+}
+
+standardize_nodes <- function(nodes, id_candidates = c("id", "Id", "ID", "name", "Name")) {
+  nodes <- nodes %>%
+    janitor::clean_names() %>%
+    clean_character_columns()
+
+  id_col <- intersect(janitor::make_clean_names(id_candidates), names(nodes))[1]
+  if (is.na(id_col)) {
+    stop("No node ID column found. Expected one of: ", paste(id_candidates, collapse = ", "))
+  }
+
+  nodes %>%
+    rename(name = all_of(id_col)) %>%
+    filter(!is.na(name), name != "") %>%
+    filter(!name %in% nodes_to_drop) %>%
+    distinct(name, .keep_all = TRUE)
+}
+
+standardize_edges <- function(edges) {
+  edges <- edges %>%
+    janitor::clean_names() %>%
+    clean_character_columns()
+
+  if (all(c("source", "target") %in% names(edges))) {
+    edges <- edges %>% rename(from = source, to = target)
+  }
+
+  if (!all(c("from", "to") %in% names(edges))) {
+    stop("Edge table must contain source/target or from/to columns.")
+  }
+
+  edges %>%
+    filter(!is.na(from), from != "", !is.na(to), to != "") %>%
+    filter(!from %in% nodes_to_drop, !to %in% nodes_to_drop)
+}
+
+validate_network_inputs <- function(nodes, edges, network_name = "network") {
+  missing_nodes <- setdiff(unique(c(edges$from, edges$to)), nodes$name)
+  duplicate_nodes <- nodes$name[duplicated(nodes$name)]
+
+  if (length(missing_nodes) > 0) {
+    warning(network_name, " has edge endpoints missing from the node table: ", paste(missing_nodes, collapse = ", "))
+  }
+  if (length(duplicate_nodes) > 0) {
+    warning(network_name, " has duplicate node IDs: ", paste(unique(duplicate_nodes), collapse = ", "))
+  }
+
+  tibble(
+    network = network_name,
+    n_nodes = nrow(nodes),
+    n_edges = nrow(edges),
+    missing_node_count = length(missing_nodes),
+    duplicate_node_count = length(unique(duplicate_nodes))
+  )
+}
+```
+
+```{r helper-network-metrics}
+replace_nonfinite <- function(x) {
+  x[!is.finite(x)] <- NA_real_
+  x
+}
+
+make_graph <- function(nodes, edges, directed = TRUE) {
+  graph_from_data_frame(
+    d = edges %>% select(from, to, everything()),
+    vertices = nodes,
+    directed = directed
+  )
+}
+
+calculate_node_metrics <- function(graph) {
+  undirected_graph <- as.undirected(graph, mode = "collapse")
+
+  tibble(
+    name = V(graph)$name,
+    degree_in = degree(graph, mode = "in"),
+    degree_out = degree(graph, mode = "out"),
+    degree_total = degree(graph, mode = "all"),
+    closeness_in = replace_nonfinite(closeness(graph, mode = "in", weights = NA, normalized = TRUE)),
+    closeness_out = replace_nonfinite(closeness(graph, mode = "out", weights = NA, normalized = TRUE)),
+    betweenness = replace_nonfinite(betweenness(graph, weights = NA, normalized = TRUE)),
+    eigenvector = replace_nonfinite(eigen_centrality(graph, directed = TRUE, weights = NA)$vector),
+    clustering = replace_nonfinite(transitivity(undirected_graph, type = "local", isolates = "zero"))
+  )
+}
+
+count_complete_triads <- function(graph) {
+  undirected_graph <- as.undirected(graph, mode = "collapse")
+  triads <- cliques(undirected_graph, min = 3, max = 3)
+  nodes_in_triads <- unique(unlist(triads))
+
+  tibble(
+    complete_triads = length(triads),
+    nodes_in_complete_triads = length(nodes_in_triads),
+    prop_nodes_in_complete_triads = length(nodes_in_triads) / vcount(graph)
+  )
+}
+
+calculate_network_metrics <- function(graph, network_name) {
+  undirected_graph <- as.undirected(graph, mode = "collapse")
+  triad_counts <- count_complete_triads(graph)
+  directed_triad_census <- tryCatch(triad_census(graph), error = function(e) rep(NA_real_, 16))
+
+  tibble(
+    network = network_name,
+    nodes = vcount(graph),
+    edges = ecount(graph),
+    density = edge_density(graph, loops = FALSE),
+    mean_degree = mean(degree(graph, mode = "all"), na.rm = TRUE),
+    mean_in_degree = mean(degree(graph, mode = "in"), na.rm = TRUE),
+    mean_out_degree = mean(degree(graph, mode = "out"), na.rm = TRUE),
+    reciprocity = reciprocity(graph),
+    global_clustering = transitivity(undirected_graph, type = "global"),
+    average_local_clustering = transitivity(undirected_graph, type = "average", isolates = "zero"),
+    avg_path_length = mean_distance(graph, directed = TRUE, unconnected = TRUE, weights = NA),
+    diameter = diameter(graph, directed = TRUE, unconnected = TRUE, weights = NA),
+    isolates = sum(degree(graph, mode = "all") == 0),
+    leaf_nodes = sum(degree(graph, mode = "all") == 1),
+    prop_leaf_nodes = mean(degree(graph, mode = "all") == 1),
+    directed_closed_triads = sum(directed_triad_census[c("030T", "120C", "300")], na.rm = TRUE)
+  ) %>%
+    bind_cols(triad_counts)
+}
+
+read_network_pair <- function(nodes_file, edges_file, network_name, directed = TRUE) {
+  nodes <- readr::read_csv(nodes_file, show_col_types = FALSE) %>% standardize_nodes()
+  edges <- readr::read_csv(edges_file, show_col_types = FALSE) %>% standardize_edges()
+  validation <- validate_network_inputs(nodes, edges, network_name)
+  graph <- make_graph(nodes, edges, directed = directed)
+
+  list(
+    network = network_name,
+    nodes = nodes,
+    edges = edges,
+    validation = validation,
+    graph = graph,
+    node_metrics = calculate_node_metrics(graph),
+    network_metrics = calculate_network_metrics(graph, network_name)
+  )
+}
+```
+
+# 3. Full combined network
+
+The full network is used to calculate combined node-level metrics and generate Gephi-ready node and edge files. The analysis treats ties as directed for centrality measures. Clustering and complete triads are calculated on an undirected collapsed version of the graph because these measures are commonly interpreted as closure regardless of direction.
+
+```{r full-network}
+full_network <- read_network_pair(
+  nodes_file = full_nodes_file,
+  edges_file = full_edges_file,
+  network_name = "ALL",
+  directed = TRUE
+)
+
+full_validation <- full_network$validation
+knitr::kable(full_validation, caption = "Full network input validation")
+```
+
+```{r full-node-metrics}
+full_nodes_with_metrics <- full_network$nodes %>%
+  left_join(full_network$node_metrics, by = "name") %>%
+  rename(Id = name)
+
+full_edges_export <- full_network$edges %>%
+  rename(source = from, target = to)
+
+readr::write_csv(full_network$node_metrics %>% rename(Id = name), "all_node_metrics_unweighted_clean.csv")
+readr::write_csv(full_nodes_with_metrics, "all_node_attributes_unweighted_clean.csv")
+readr::write_csv(full_edges_export, "all_edgelist_unweighted_clean.csv")
+
+knitr::kable(head(full_nodes_with_metrics), caption = "Full network node metrics preview")
+```
+
+```{r full-network-plot}
+set.seed(123)
+plot(
+  full_network$graph,
+  main = "Combined farmer information-sharing network",
+  vertex.label = NA,
+  vertex.size = 4,
+  vertex.color = "lightblue",
+  edge.arrow.size = 0.25,
+  layout = layout_with_fr(full_network$graph)
+)
+```
+
+# 4. Six individual networks
+
+The same cleaning and metric functions are applied to all six networks. This replaces six nearly identical import-and-analysis blocks with one reproducible loop.
+
+```{r individual-networks}
+individual_networks <- purrr::pmap(
+  list(network_files$nodes_file, network_files$edges_file, network_files$network),
+  read_network_pair,
+  directed = TRUE
+) %>%
+  rlang::set_names(network_files$network)
+
+network_validation <- purrr::map_dfr(individual_networks, "validation")
+network_metrics <- purrr::map_dfr(individual_networks, "network_metrics")
+
+readr::write_csv(network_metrics, "network_metrics_clean.csv")
+
+knitr::kable(network_validation, caption = "Input validation for individual networks")
+knitr::kable(network_metrics, digits = 3, caption = "Network-level metrics by network")
+```
+
+```{r network-metric-plots}
+network_metrics_long <- network_metrics %>%
+  select(network, density, reciprocity, global_clustering, avg_path_length, prop_nodes_in_complete_triads) %>%
+  pivot_longer(-network, names_to = "metric", values_to = "value")
+
+ggplot(network_metrics_long, aes(x = reorder(network, value), y = value, fill = network)) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~ metric, scales = "free_y") +
+  coord_flip() +
+  labs(x = NULL, y = NULL, title = "Selected network metrics across demonstration networks") +
+  theme_minimal()
+```
+
+```{r export-individual-gephi-files}
+# Export cleaned node and edge tables with calculated metrics for each network.
+purrr::iwalk(individual_networks, function(net, network_name) {
+  nodes_out <- net$nodes %>%
+    left_join(net$node_metrics, by = "name") %>%
+    rename(Id = name)
+
+  edges_out <- net$edges %>%
+    rename(source = from, target = to)
+
+  readr::write_csv(nodes_out, paste0(str_to_lower(network_name), "_node_attributes_unweighted_clean.csv"))
+  readr::write_csv(edges_out, paste0(str_to_lower(network_name), "_edgelist_unweighted_clean.csv"))
+})
+```
+
+# 5. Ego-network density
+
+This section calculates the density of each ego's one-step neighborhood in the full network. It assumes the node table contains an `ego` indicator coded as 1 for focal farmers.
+
+```{r ego-density}
+if ("ego" %in% names(full_network$nodes)) {
+  egos <- full_network$nodes %>%
+    filter(ego == 1) %>%
+    pull(name)
+
+  ego_density <- make_ego_graph(full_network$graph, order = 1, nodes = egos, mode = "all") %>%
+    purrr::map_dbl(edge_density) %>%
+    tibble(Ego = egos, Density = .)
+
+  knitr::kable(ego_density, digits = 3, caption = "One-step ego-network density")
+} else {
+  message("Skipping ego-density analysis because no ego column was found.")
+}
+```
+
+# 6. Demonstration-status comparisons
+
+This optional section compares centrality metrics by demonstration status if the full node table contains a `demo` or `demo_farmer` indicator. The Wilcoxon rank-sum test is used because centrality measures are often skewed.
+
+```{r demo-comparisons}
+demo_column <- intersect(c("demo", "demo_farmer", "demo_status"), names(full_nodes_with_metrics))[1]
+
+if (!is.na(demo_column)) {
+  demo_data <- full_nodes_with_metrics %>%
+    mutate(demo_group = as.factor(.data[[demo_column]])) %>%
+    filter(!is.na(demo_group))
+
+  centrality_vars <- c("degree_in", "degree_out", "betweenness", "eigenvector", "clustering")
+
+  demo_summary <- demo_data %>%
+    group_by(demo_group) %>%
+    summarise(
+      n = n(),
+      across(all_of(centrality_vars), list(mean = ~ mean(.x, na.rm = TRUE), median = ~ median(.x, na.rm = TRUE))),
+      .groups = "drop"
+    )
+
+  demo_tests <- purrr::map_dfr(centrality_vars, function(variable_name) {
+    test_data <- demo_data %>% select(demo_group, value = all_of(variable_name)) %>% filter(!is.na(value))
+    if (n_distinct(test_data$demo_group) == 2) {
+      broom::tidy(wilcox.test(value ~ demo_group, data = test_data)) %>% mutate(variable = variable_name)
+    } else {
+      tibble(variable = variable_name, statistic = NA_real_, p.value = NA_real_, method = "Wilcoxon test skipped: demo variable does not have two groups")
+    }
+  })
+
+  knitr::kable(demo_summary, digits = 3, caption = "Centrality summary by demonstration status")
+  knitr::kable(demo_tests, digits = 4, caption = "Wilcoxon tests comparing centrality by demonstration status")
+} else {
+  message("Skipping demonstration-status comparisons because no demo column was found.")
+}
+```
+
+# 7. Gower-distance cluster analysis
+The manuscript reports two final groups: conservation leaders and conservation curious. 
+```{r cluster-analysis}
+
+linkage_method <- "ward.D2"
+final_k <- 2
+
+cluster_raw <- readr::read_csv(cluster_file, show_col_types = FALSE) %>%
+  janitor::clean_names() %>%
+  clean_character_columns()
+
+# Variables used in the manuscript cluster analysis.
+cluster_vars <- c("degree_in", "eigenvector", "clustering", "perc_cc", "perc_ct")
+
+missing_cluster_vars <- setdiff(cluster_vars, names(cluster_raw))
+if (length(missing_cluster_vars) > 0) {
+  stop("Missing manuscript cluster variables: ", paste(missing_cluster_vars, collapse = ", "))
+}
+
+cluster_data <- cluster_raw %>%
+  select(all_of(cluster_vars)) %>%
+  mutate(across(everything(), ~ as.numeric(.x)))
+
+# Remove rows with missing values for the variables used to calculate Gower distance.
+cluster_complete <- cluster_raw %>%
+  mutate(row_id = row_number()) %>%
+  bind_cols(cluster_data %>% rename_with(~ paste0(.x, "_cluster_input"))) %>%
+  filter(if_all(ends_with("_cluster_input"), ~ !is.na(.x)))
+
+cluster_matrix <- cluster_complete %>%
+  select(paste0(cluster_vars, "_cluster_input")) %>%
+  rename_with(~ stringr::str_remove(.x, "_cluster_input$"))
+
+gower_dist <- cluster::daisy(cluster_matrix, metric = "gower")
+hc <- hclust(gower_dist, method = linkage_method)
+
+plot(
+  hc,
+  labels = FALSE,
+  main = paste("Hierarchical clustering using Gower distance and", linkage_method, "linkage"),
+  xlab = "",
+  sub = ""
+)
+```
+
+```{r cluster-silhouette}
+k_values <- 2:min(10, nrow(cluster_matrix) - 1)
+
+silhouette_results <- purrr::map_dfr(k_values, function(k_value) {
+  pam_fit <- cluster::pam(gower_dist, diss = TRUE, k = k_value)
+  tibble(k = k_value, avg_silhouette_width = pam_fit$silinfo$avg.width)
+})
+
+optimal_k <- silhouette_results$k[which.max(silhouette_results$avg_silhouette_width)]
+
+knitr::kable(silhouette_results, digits = 3, caption = "Average silhouette width by number of clusters")
+
+plot(
+  silhouette_results$k,
+  silhouette_results$avg_silhouette_width,
+  type = "b",
+  pch = 19,
+  xlab = "Number of clusters",
+  ylab = "Average silhouette width",
+  main = "Silhouette analysis"
+)
+
+abline(v = optimal_k, lty = 2, col = "red")
+abline(v = final_k, lty = 3, col = "blue")
+legend(
+  "topright",
+  legend = c("Maximum silhouette", "Final manuscript k"),
+  lty = c(2, 3),
+  col = c("red", "blue"),
+  bty = "n"
+)
+```
+
+```{r cluster-results}
+cluster_assignments <- cutree(hc, k = final_k)
+
+cluster_results <- cluster_complete %>%
+  select(-ends_with("_cluster_input")) %>%
+  mutate(cluster_numeric = factor(cluster_assignments))
+
+# Label the cluster with higher social connectivity and cover crop adoption as conservation leaders.
+cluster_profiles_for_labels <- cluster_results %>%
+  group_by(cluster_numeric) %>%
+  summarise(
+    leader_score = mean(
+      scale(degree_in)[, 1] +
+        scale(eigenvector)[, 1] +
+        scale(clustering)[, 1] +
+        scale(perc_cc)[, 1],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+leader_cluster <- cluster_profiles_for_labels$cluster_numeric[
+  which.max(cluster_profiles_for_labels$leader_score)
+]
+
+cluster_results <- cluster_results %>%
+  mutate(
+    cluster = if_else(
+      cluster_numeric == leader_cluster,
+      "conservation leaders",
+      "conservation curious"
+    ),
+    cluster = factor(
+      cluster,
+      levels = c("conservation leaders", "conservation curious")
+    )
+  )
+
+readr::write_csv(cluster_results, "hierarchical_clusters_with_ids_clean.csv")
+
+cluster_sizes <- cluster_results %>%
+  count(cluster, name = "n")
+
+cluster_summary <- cluster_results %>%
+  group_by(cluster) %>%
+  summarise(
+    n = n(),
+    across(all_of(cluster_vars), ~ mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+knitr::kable(cluster_sizes, caption = "Cluster sizes")
+knitr::kable(cluster_summary, digits = 3, caption = "Mean manuscript cluster variables by cluster")
+```
+
+```{r cluster-tests}
+# Demonstration status describes the clusters but was not used to create them.
+if ("demo" %in% names(cluster_results)) {
+  demo_cluster_table <- table(cluster_results$cluster, cluster_results$demo)
+  knitr::kable(demo_cluster_table, caption = "Cluster by demonstration status")
+  print(chisq.test(demo_cluster_table))
+}
+
+# Manuscript non-parametric tests.
+kruskal_results <- purrr::map_dfr(cluster_vars, function(variable_name) {
+  broom::tidy(kruskal.test(cluster_results[[variable_name]] ~ cluster_results$cluster)) %>%
+    mutate(variable = variable_name)
+})
+
+wilcox_results <- purrr::map_dfr(cluster_vars, function(variable_name) {
+  broom::tidy(
+    wilcox.test(cluster_results[[variable_name]] ~ cluster_results$cluster, exact = FALSE)
+  ) %>%
+    mutate(variable = variable_name)
+})
+
+knitr::kable(
+  kruskal_results,
+  digits = 4,
+  caption = "Kruskal-Wallis tests comparing manuscript variables across clusters"
+)
+
+knitr::kable(
+  wilcox_results,
+  digits = 4,
+  caption = "Wilcoxon rank-sum tests comparing manuscript variables across clusters"
+)
+```
+
+# 8. spatial analysis
+
+This section tests whether geographic distance is associated with the presence or strength of information-sharing ties. It requires node latitude/longitude and an edge table with `source`, `target`, and optionally `weight`.
+
+```{r spatial-analysis}
+if (file.exists(spatial_file)) {
+  spatial_nodes <- readr::read_csv(spatial_file, show_col_types = FALSE) %>%
+    janitor::clean_names() %>%
+    clean_character_columns() %>%
+    rename(id = any_of(c("id", "name")))
+
+  if (all(c("id", "lat", "long") %in% names(spatial_nodes))) {
+    focal_nodes <- spatial_nodes %>% filter(!is.na(lat), !is.na(long))
+
+    dyads <- combn(focal_nodes$id, 2, simplify = FALSE) %>%
+      purrr::map_dfr(~ tibble(ego1 = .x[1], ego2 = .x[2])) %>%
+      left_join(focal_nodes %>% select(id, lat, long), by = c("ego1" = "id")) %>%
+      rename(lat1 = lat, lon1 = long) %>%
+      left_join(focal_nodes %>% select(id, lat, long), by = c("ego2" = "id")) %>%
+      rename(lat2 = lat, lon2 = long) %>%
+      mutate(
+        distance_km = geosphere::distHaversine(cbind(lon1, lat1), cbind(lon2, lat2)) / 1000,
+        pair_id = paste0(pmin(ego1, ego2), "_", pmax(ego1, ego2)),
+        net1 = substr(ego1, 2, 2),
+        net2 = substr(ego2, 2, 2),
+        same_network = as.integer(net1 == net2),
+        log_distance = log(distance_km + 1)
+      )
+
+    edges_for_spatial <- full_network$edges %>%
+      mutate(pair_id = paste0(pmin(from, to), "_", pmax(from, to))) %>%
+      distinct(pair_id, .keep_all = TRUE)
+
+    dyads <- dyads %>%
+      mutate(connected = as.integer(pair_id %in% edges_for_spatial$pair_id)) %>%
+      left_join(edges_for_spatial %>% select(pair_id, any_of("weight")), by = "pair_id")
+
+    model_connection <- glm(connected ~ log_distance + same_network, data = dyads, family = binomial)
+    print(summary(model_connection))
+
+    if ("weight" %in% names(dyads)) {
+      model_weight <- lm(weight ~ distance_km + same_network, data = dyads %>% filter(!is.na(weight)))
+      print(summary(model_weight))
+    }
+  } else {
+    message("Skipping spatial analysis because id, lat, and long columns were not found.")
+  }
+} else {
+  message("Skipping spatial analysis because spatial_file does not exist.")
+}
+```
+
+# 9. Reproducibility information
+
+```{r session-info}
+sessionInfo()
+```
